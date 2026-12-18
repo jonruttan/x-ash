@@ -220,7 +220,7 @@ dispatching. It tokenizes on its own base to do that. The terms are in x-lang's
 - An action on a signal: `trap 'cmd' INT` is refused. The platform's signal
   door takes ignore and default only.
 - Job control: `jobs`, `fg` and `bg`.
-- `test`'s `-r`, `-w`, `-x` and `-ef`.
+- `test`'s `-ef`.
 - `command -p`, which is refused rather than ignored.
 
 ## Status

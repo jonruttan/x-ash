@@ -6,12 +6,11 @@ Besides `-e -f -d -s`, `test` answers:
     test follows a link, so `-e` on a dangling one is false
   - `-p` a FIFO, `-S` a socket, `-b` a block device, `-c` a character device
   - `-u`, `-g` and `-k`, the setuid, setgid and sticky bits
+  - `-r`, `-w` and `-x`, whether this process may read, write or run it:
+    the mode read against the effective ids, as busybox's `test` does
   - `-t FD`, whether a descriptor is a terminal
   - `f1 -nt f2` and `f1 -ot f2`, by modification time
   - `s1 < s2` and `s1 > s2`, by byte
-
-`-r`, `-w` and `-x` are not among them: they ask access(2), which answers for
-the process as well as the file, and the platform has no door to it yet.
 
 Expectations match `/bin/sh` and `dash` but for two, where they disagree with
 each other and this follows bash:
@@ -29,6 +28,17 @@ each other and this follows bash:
 ```
 ---
     links
+
+### what this process may read, write and run
+
+Root reads and writes anything and runs what has an execute bit, so the two
+answers that are no for an owner are asked of anyone else.
+
+```sh
+(do (sh-eval "( d=$(mktemp -d); cd \"$d\"; : > f; chmod 600 f; : > g; chmod 100 g; : > h; chmod 001 h; [ -r f ] && [ -w f ] && [ ! -x f ] && [ -x g ] && [ -x \"$d\" ] && [ ! -r missing ] && [ ! -w missing ] && [ ! -x missing ] && { [ \"$(id -u)\" = 0 ] || { [ ! -r g ] && [ ! -x h ]; }; } && echo access; cd /; rm -rf \"$d\" )") ())
+```
+---
+    access
 
 ### a FIFO
 

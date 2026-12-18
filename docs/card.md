@@ -401,7 +401,7 @@ echo *                            # -> *
 | POSIX's language, and no more               | arrays, `[[ ]]`, `{a,b}`       |
 | `trap 'CMD' INT` is refused                 | runs CMD on the signal         |
 | no `jobs`, `fg`, `bg`                       | job control                    |
-| `test` has no `-r`, `-w`, `-x`, `-ef`       | has them                       |
+| `test` has no `-ef`                         | has it                         |
 | `command -p` is refused                     | uses a default PATH            |
 | a `( )` that outlives the shell can lose output | does not                   |
 
