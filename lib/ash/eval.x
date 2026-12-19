@@ -21,7 +21,8 @@
   sh-open-append sh-open-rdwr sh-open-new sh-open-existing sh-close sh-dup2
   sh-pipe sh-getenv sh-setenv sh-unsetenv sh-environ sh-chdir sh-getcwd
   sh-path-file-type sh-path-size sh-path-mode sh-lpath-file-type
-  sh-path-mtime sh-read-file sh-read-line-fd sh-read-hit-eof? sh-read-all-fd
+  sh-path-mtime sh-path-permits? sh-read-file sh-read-line-fd
+  sh-read-hit-eof? sh-read-all-fd
   sh-list-dir sh-sort-strings sh-fd-write ash-int-type ash-join
   ash-number->str str-append-2 token-read-str fx* set-first! set-rest!)
 (import ash/tokens
@@ -4466,8 +4467,8 @@
 
 ; `-L` and `-h` ask about the path itself, so they look without following a
 ; link; every other test follows it, as `-e` on a dangling link answers false.
-; `-r`, `-w` and `-x` are not here: they are access(2)'s question, which asks
-; about the process as well as the file, and the platform has no door to it.
+; `-r`, `-w` and `-x` ask about the process as well as the file: the mode
+; read against our own ids, as busybox's test does (sh-path-permits?).
 (def %sh-file-ops
   (list (pair "-e" (fn (_ file-type path) (not (null? file-type))))
         (pair "-f" (fn (_ file-type path) (eq? file-type (lit file))))
@@ -4482,7 +4483,10 @@
         (pair "-c" (fn (_ file-type path) (eq? file-type (lit char))))
         (pair "-u" (fn (_ kind path) (%sh-mode-bit? path 2048)))
         (pair "-g" (fn (_ kind path) (%sh-mode-bit? path 1024)))
-        (pair "-k" (fn (_ kind path) (%sh-mode-bit? path 512)))))
+        (pair "-k" (fn (_ kind path) (%sh-mode-bit? path 512)))
+        (pair "-r" (fn (_ kind path) (sh-path-permits? path 4)))
+        (pair "-w" (fn (_ kind path) (sh-path-permits? path 2)))
+        (pair "-x" (fn (_ kind path) (sh-path-permits? path 1)))))
 
 ; `-t FD`: whether the descriptor is a terminal.  A word that is not a number
 ; names no descriptor, and is none.

@@ -233,6 +233,10 @@
 (def %sys-getcwd (method-of Sys (lit getcwd)))
 (def %sys-fd-read (method-of Sys (lit fd-read)))
 (def %sys-fd-write (method-of Sys (lit fd-write)))
+(def %sys-geteuid (method-of Sys (lit geteuid)))
+(def %sys-getgid (method-of Sys (lit getgid)))
+(def %sys-getegid (method-of Sys (lit getegid)))
+(def %sys-getgroups (method-of Sys (lit getgroups)))
 (def %file-stat (method-of File (lit stat)))
 (def %file-type (method-of File (lit type)))
 (def %file-ltype (method-of File (lit ltype)))
@@ -339,6 +343,47 @@
 (def sh-path-mode
   (fn (_ path)
     (guard (_ 0) (rest (%assoc-entry Assoc (lit mode) (%file-stat File path))))))
+
+; Whether this process may read (WANT 4), write (2) or run (1) the path --
+; what `test -r`, `-w` and `-x` ask.  busybox 1.36.1's test_eaccess
+; (coreutils/test.c): access(2)'s answer worked out from the mode with the
+; EFFECTIVE ids, where access(2) itself asks with the real ones.  Root reads
+; and writes anything, and runs what has any execute bit; otherwise the
+; owner's bits when the file is ours, the group's when one of our groups is
+; its group, the others' for the rest.  A path that is not there permits
+; nothing.
+(def sh-path-permits?
+  (fn (_ path want)
+    (guard (_ ())
+      (%sh-permits? (%file-stat File path) want (%sys-geteuid Sys)))))
+
+(def %sh-permits?
+  (fn (_ st want euid)
+    (def mode (rest (%assoc-entry Assoc (lit mode) st)))
+    (def set? (fn (_ bits) (not (= 0 (& mode bits)))))
+    (match
+      ((and (= euid 0) (not (= want 1))) #t)
+      ; 0o111
+      ((and (= euid 0) (set? 73)) #t)
+      ((= euid (rest (%assoc-entry Assoc (lit uid) st))) (set? (fx* want 64)))
+      ((%sh-group-member? (rest (%assoc-entry Assoc (lit gid) st)))
+        (set? (fx* want 8)))
+      (#t (set? want)))))
+
+; busybox's is_a_group_member: the real group, the effective one, or one of
+; the supplementary ones, asked for only when neither of the first two is it
+(def %sh-group-member?
+  (fn (_ gid)
+    (def among?
+      (fn (self gs)
+        (match
+          ((null? gs) ())
+          ((= gid (first gs)) #t)
+          (#t (self (rest gs))))))
+    (match
+      ((= gid (%sys-getgid Sys)) #t)
+      ((= gid (%sys-getegid Sys)) #t)
+      (#t (among? (%sys-getgroups Sys))))))
 
 ; The file type of the path itself, a symbolic link reporting 'link rather than
 ; its target's file type -- what `test -L` asks -- or nil when nothing is there.
@@ -500,6 +545,7 @@
   sh-open-existing sh-close sh-dup2 sh-pipe
   sh-getenv sh-setenv sh-unsetenv sh-environ sh-chdir sh-getcwd
   sh-path-file-type sh-path-size sh-path-mode sh-lpath-file-type sh-path-mtime
+  sh-path-permits?
   sh-read-file sh-read-line sh-read-line-fd
   sh-read-hit-eof? sh-read-all-fd sh-list-dir sh-sort-strings sh-fd-write
   ; the helpers the other modules read
