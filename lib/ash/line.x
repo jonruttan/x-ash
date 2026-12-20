@@ -169,18 +169,128 @@
 
 ; --- completion ---------------------------------------------------------------
 
-; The word being typed: the bytes from the last space, tab, `|`, `;`, `&`,
-; `(` or `<`/`>` before the cursor.
+; The word being typed: the bytes after the last space, tab, `|`, `;`, `&`,
+; `(` or `<`/`>` before the cursor that no quote or backslash takes as text,
+; so `"Star T` is one word.
+(def %ash-separators (list #\space #\tab #\newline #\| #\; #\& #\( #\) #\< #\>))
+; Whether the quote in force, nil outside one, is q.
+(def %ash-in? (fn (_ open q) (if (null? open) #f (= open q))))
+(def %ash-word-start
+  (fn (_ before)
+    (let ((n (Str8 length before)))
+      (let ((go (fn (self i start open)
+                  (if (>= i n) start
+                    (let ((c (Str8 ref i before)))
+                      (match
+                        ((%ash-in? open #\') (self (+ i 1) start (if (= c #\') () open)))
+                        ((= c #\\) (self (+ i 2) start open))
+                        ((%ash-in? open #\") (self (+ i 1) start (if (= c #\") () open)))
+                        ((if (= c #\') #t (= c #\")) (self (+ i 1) start c))
+                        ((List includes? c %ash-separators) (self (+ i 1) (+ i 1) ()))
+                        (#t (self (+ i 1) start open))))))))
+        (go 0 0 ())))))
+
 (def %ash-word-at
   (fn (_ ed)
     (let ((before (ed before)))
-      (let ((n (Str8 length before)))
+      (let ((s (%ash-word-start before)))
+        (Str8 sub s (- (Str8 length before) s) before)))))
+
+; --- quoting -------------------------------------------------------------------
+;
+; What a word typed with quotes stands for, and how a name goes back into the
+; line.  The word `"Star T` means `Star T`; the name `Star Trek` goes back as
+; `"Star Trek"`, in the quotes the word was begun with, or in double quotes
+; when it holds a byte the shell would read as more than text and the word
+; had none.  A `~/` the word begins with stays outside, so that it still
+; expands.
+
+; The text a typed word stands for: quotes taken off, a backslash's byte
+; kept and the backslash dropped, as the shell reads them.  An unclosed quote
+; runs to the end.
+(def %ash-unquote
+  (fn (_ word)
+    (let ((n (Str8 length word)))
+      (let ((go (fn (self i open acc)
+                  (if (>= i n) (Str8 join "" (List reverse acc))
+                    (let ((c (Str8 ref i word)) (one (Str8 sub i 1 word)))
+                      (match
+                        ((%ash-in? open #\')
+                          (if (= c #\') (self (+ i 1) () acc) (self (+ i 1) open (pair one acc))))
+                        ((%ash-in? open #\")
+                          (match
+                            ((= c #\") (self (+ i 1) () acc))
+                            ((if (= c #\\) (< (+ i 1) n) #f)
+                              (let ((d (Str8 ref (+ i 1) word)))
+                                (if (List includes? d (list #\$ #\` #\" #\\))
+                                  (self (+ i 2) open (pair (Str8 sub (+ i 1) 1 word) acc))
+                                  (self (+ i 1) open (pair one acc)))))
+                            (#t (self (+ i 1) open (pair one acc)))))
+                        ((if (= c #\') #t (= c #\")) (self (+ i 1) c acc))
+                        ((= c #\\)
+                          (if (< (+ i 1) n) (self (+ i 2) () (pair (Str8 sub (+ i 1) 1 word) acc))
+                            (self (+ i 1) () acc)))
+                        (#t (self (+ i 1) () (pair one acc)))))))))
+        (go 0 () ())))))
+
+; The quote a word was begun with, if any: the first quote byte not after a
+; backslash.
+(def %ash-quote-of
+  (fn (_ word)
+    (let ((n (Str8 length word)))
+      (let ((go (fn (self i)
+                  (if (>= i n) ()
+                    (let ((c (Str8 ref i word)))
+                      (match
+                        ((= c #\\) (self (+ i 2)))
+                        ((if (= c #\') #t (= c #\")) c)
+                        (#t (self (+ i 1)))))))))
+        (go 0)))))
+
+; The bytes the shell reads as more than text in a word: blanks, operators,
+; quotes, expansions and the glob characters, and a `#` that starts it.
+(def %ash-special-bytes
+  (list #\space #\tab #\newline #\| #\& #\; #\< #\> #\( #\) #\$ #\` #\\ #\" #\' #\* #\? #\[))
+(def %ash-needs-quotes?
+  (fn (_ text)
+    (if (Str8 starts? "#" text) #t
+      (let ((n (Str8 length text)))
         (let ((go (fn (self i)
-                    (if (<= i 0) 0
-                      (let ((c (Str8 ref (- i 1) before)))
-                        (if (List includes? c (list #\space #\tab #\| #\; #\& #\( #\< #\>))
-                          i (self (- i 1))))))))
-          (Str8 sub (go n) (- n (go n)) before))))))
+                    (if (>= i n) #f
+                      (if (List includes? (Str8 ref i text) %ash-special-bytes) #t
+                        (self (+ i 1)))))))
+          (go 0))))))
+
+; text inside the quote q, closed when whole? is true: in double quotes a
+; `$`, `` ` ``, `"` and `\` take a backslash; in single quotes a `'` is
+; closed, escaped and opened again.
+(def %ash-quoted
+  (fn (_ q text whole?)
+    (let ((n (Str8 length text)) (dq? (= q #\")))
+      (let ((go (fn (self i acc)
+                  (if (>= i n) (Str8 join "" (List reverse acc))
+                    (let ((c (Str8 ref i text)) (one (Str8 sub i 1 text)))
+                      (self (+ i 1)
+                        (pair (match
+                                ((if dq? (List includes? c (list #\$ #\` #\" #\\)) #f)
+                                  (Str8 append "\\" one))
+                                ((if dq? #f (= c #\')) "'\\''")
+                                (#t one))
+                              acc)))))))
+        (let ((mark (if dq? "\"" "'")))
+          (Str8 append mark (Str8 append (go 0 ()) (if whole? mark ""))))))))
+
+; How a name goes back over the typed word: as it is when neither needs
+; quoting, else quoted -- in the word's own quote, or double quotes.
+(def %ash-writer
+  (fn (_ raw)
+    (let ((q (%ash-quote-of raw)))
+      (fn (_ name whole?)
+        (if (if (null? q) (not (%ash-needs-quotes? name)) #f) name
+          (let ((q (if (null? q) #\" q)))
+            (if (Str8 starts? "~/" name)
+              (Str8 append "~/" (%ash-quoted q (Str8 sub 2 (- (Str8 length name) 2) name) whole?))
+              (%ash-quoted q name whole?))))))))
 
 ; Executables on PATH, listed once per session on the first Tab: that Tab
 ; takes about two seconds on a PATH of a few thousand names, and the ones
@@ -318,14 +428,20 @@
       ((eq? (first place) (lit redirect)) (%ash-paths word #f))
       (#t (%ash-paths word (if (null? (rest place)) #f (str=? (rest place) "cd")))))))
 
+; Answers (typed . names) for the line editor.  typed is the word as it is
+; on screen when no quote is involved, in the word or in any name; otherwise
+; it is (raw meant write), so the editor writes each name back quoted.
 (def %ash-complete
   (fn (_ ed)
-    (let ((word (%ash-word-at ed)))
+    (let ((raw (%ash-word-at ed)))
       (let ((before (let ((b (ed before)))
-                      (Str8 sub 0 (- (Str8 length b) (Str8 length word)) b))))
-        (pair word
-          (List sort (fn (_ a b) (Str8 <? a b))
-            (List distinct (%ash-candidates word (%ash-word-place before)))))))))
+                      (Str8 sub 0 (- (Str8 length b) (Str8 length raw)) b)))
+            (word (%ash-unquote raw)))
+        (let ((names (List sort (fn (_ a b) (Str8 <? a b))
+                       (List distinct (%ash-candidates word (%ash-word-place before))))))
+          (pair (if (if (str=? raw word) (not (List any? %ash-needs-quotes? names)) #f) raw
+                  (list raw word (%ash-writer raw)))
+                names))))))
 
 ; --- installation -------------------------------------------------------------
 

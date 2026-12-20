@@ -124,6 +124,8 @@ cat > "$OUT" <<EOF
 ; ash/line
 (def %ash-word-at (eval (lit %ash-word-at) (module ash/line)))
 (def %ash-word-place (eval (lit %ash-word-place) (module ash/line)))
+(def %ash-unquote (eval (lit %ash-unquote) (module ash/line)))
+(def %ash-writer (eval (lit %ash-writer) (module ash/line)))
 ; ash/prims
 (def %assoc-entry (eval (lit %assoc-entry) (module ash/prims)))
 ; ash/eval
