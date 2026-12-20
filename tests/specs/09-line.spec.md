@@ -172,10 +172,89 @@ each answer so the expectations do not depend on it.
 ---
     ("~/s" "~/sfile" "~/src/" "~/sub/")
 
+### a quote or a backslash keeps a blank inside the word
+
+```sh
+(List map (fn (_ s) (%ash-word-at (new %spec-buf text s)))
+  (list "cd \"Star T" "ls Star\\ T" "ls 'a b' c" "echo \"a b\"|gre"))
+```
+---
+    ("\"Star T" "Star\\ T" "c" "gre")
+
+### the word stands for its text with the quotes taken off
+
+An unclosed quote runs to the end, and in double quotes a backslash is kept
+before a byte it does not quote.
+
+```sh
+(List map %ash-unquote
+  (list "\"Star T" "Star\\ T" "'it'\\''s" "\"a\\$b\\c\"" "plain"))
+```
+---
+    ("Star T" "Star T" "it's" "a$b\\c" "plain")
+
+### a name goes back as it is, or in double quotes when it needs them
+
+```sh
+(let ((w (%ash-writer "Sta")))
+  (list (w "Star Trek" #t) (w "Star " #f) (w "Stars" #t) (w "a$b" #t) (w "#x" #t)))
+```
+---
+    ("\"Star Trek\"" "\"Star " "Stars" "\"a\\$b\"" "\"#x\"")
+
+### a word begun with a quote keeps it, and a ~/ stays outside
+
+```sh
+(list ((%ash-writer "'Sta") "it's" #t)
+      ((%ash-writer "'Sta") "Stars" #t)
+      ((%ash-writer "\"Sta") "Stars" #t)
+      ((%ash-writer "~/M") "~/My Files/" #t))
+```
+---
+    ("'it'\\''s'" "'Stars'" "\"Stars\"" "~/\"My Files/\"")
+
+The quoting cases complete in the same directory, holding a file
+`Stand By Me` and the directories `Star Trek` and `Star Wars`.
+
+### a name holding a blank is answered with the word as typed, its text, and how to write it back
+
+The editor writes the names back one at a time as Tab goes through them,
+and the part they share, `Sta`, adds nothing to the word.
+
+```sh
+(do (File write-all (Str8 append %spec-dir "/Stand By Me") "")
+    (File mkdir (Str8 append %spec-dir "/Star Trek"))
+    (File mkdir (Str8 append %spec-dir "/Star Wars"))
+    (sh-eval (Str8 append "cd " %spec-dir))
+    (let ((r (%ash-complete (new %spec-buf text "ls Sta"))))
+      (sh-eval "cd - >/dev/null")
+      (let ((typed (first r)))
+        (list (first typed) (first (rest typed)) (rest r)
+              (List map (fn (_ n) ((first (rest (rest typed))) n #t)) (rest r))))))
+```
+---
+    ("Sta" "Sta" ("Stand By Me" "Star Trek/" "Star Wars/") ("\"Stand By Me\"" "\"Star Trek/\"" "\"Star Wars/\""))
+
+### a quoted word completes from its text, and cd's from the directories
+
+```sh
+(do (sh-eval (Str8 append "cd " %spec-dir))
+    (let ((r (%ash-complete (new %spec-buf text "cd \"Star T"))))
+      (sh-eval "cd - >/dev/null")
+      (let ((typed (first r)))
+        (list (first typed) (first (rest typed)) (rest r)
+              ((first (rest (rest typed))) (first (rest r)) #t)))))
+```
+---
+    ("\"Star T" "Star T" ("Star Trek/") "\"Star Trek/\"")
+
 ### the directory made for these cases is removed
 
 ```sh
-(do (File unlink (Str8 append %spec-dir "/sfile"))
+(do (File unlink (Str8 append %spec-dir "/Stand By Me"))
+    (File rmdir (Str8 append %spec-dir "/Star Trek"))
+    (File rmdir (Str8 append %spec-dir "/Star Wars"))
+    (File unlink (Str8 append %spec-dir "/sfile"))
     (File unlink (Str8 append %spec-dir "/.hidden"))
     (File rmdir (Str8 append %spec-dir "/src"))
     (File rmdir (Str8 append %spec-dir "/sub"))
