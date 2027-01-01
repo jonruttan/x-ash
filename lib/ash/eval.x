@@ -16,6 +16,7 @@
 (module ash/eval)
 (import ash/prims
   convert char->integer string-length string-ref substring string-append
+  make-string
   string=? string? length reverse append map filter drop nth last fx<? fx+
   sh-fork sh-exec sh-wait sh-exit sh-getpid sh-open-read sh-open-write
   sh-open-append sh-open-rdwr sh-open-new sh-open-existing sh-close sh-dup2
@@ -23,7 +24,7 @@
   sh-path-file-type sh-path-size sh-path-mode sh-lpath-file-type
   sh-path-mtime sh-path-permits? sh-read-file sh-read-line-fd
   sh-read-hit-eof? sh-read-all-fd
-  sh-list-dir sh-sort-strings sh-fd-write ash-int-type ash-join
+  sh-list-dir sh-sort-strings sh-fd-write sh-fd-write-bytes ash-int-type ash-join
   ash-number->str str-append-2 token-read-str fx* set-first! set-rest!)
 (import ash/tokens
   sh-tokenize mk-tok-word sh-digit? sh-op-start? sh-ws? sh-hd-jit sh-hd-raw
@@ -4146,6 +4147,550 @@
 (def %sh-byte-string
   (fn (_ v) (bytes->str (list v))))
 
+; `printf FORMAT [ARGUMENT...]`, as busybox ash has it (coreutils/printf.c,
+; libbb/process_escape_sequence.c).  FORMAT is read once, into pieces, and
+; gone over until the arguments run out; a pass that takes none is the last.
+;
+;   %d %i         a signed number      %s   a string
+;   %u %o %x %X   an unsigned number   %c   an argument's first byte
+;   %b            a string with its backslash escapes read
+;   %%            a percent sign
+;
+; The flags are - + space # and 0; a width and a precision are digits or *,
+; which takes the next argument; the size letters l L h z are passed over.  A
+; number is decimal, 0 and octal digits, 0x and hex digits, or a quote and a
+; character, whose byte it is.  One that is none of these is reported, printed
+; as 0, and makes the status 1.  A missing argument is the empty string, and
+; an empty number 0, as POSIX has it and dash and bash do; busybox reports it.
+;
+; A format with a floating-point conversion -- %f %e %E %g %G -- is handed
+; whole to the printf on PATH.
+;
+; A piece is text, or `nul` for the byte 0, which no string here can hold;
+; `stop` where a \c ends the output; (bad . TEXT) where TEXT opens with no
+; conversion; or (dir FLAGS WIDTH PRECISION CONVERSION), a width or precision
+; being a number, nil when not given, or `star`.
+(def %sh-printf
+  (fn (_ wds)
+    (def ops (%sh-printf-operands wds))
+    (match
+      ((null? ops) (do (%stderr "ash: usage: printf FORMAT [ARGUMENT...]\n") 2))
+      (#t (%sh-printf-format (first ops) (rest ops) wds)))))
+
+(def %sh-printf-operands
+  (fn (_ wds)
+    (match
+      ((null? wds) ())
+      ((string=? (first wds) "--") (rest wds))
+      (#t wds))))
+
+(def %sh-printf-format
+  (fn (_ format args wds)
+    (def pieces (%sh-printf-pieces format 0 (string-length format) ()))
+    (match
+      ((%sh-printf-float? pieces) (%sh-run-external "printf" wds ()))
+      (#t (%sh-printf-pass pieces pieces args args () 0)))))
+
+(def %sh-printf-float?
+  (fn (self pieces)
+    (match
+      ((null? pieces) ())
+      ((not (pair? (first pieces))) (self (rest pieces)))
+      ((eq? (first (first pieces)) (lit bad)) ())
+      ((sh-str-has-char? "feEgG" (nth 4 (first pieces))) #t)
+      (#t (self (rest pieces))))))
+
+; --- printf: the format's pieces
+
+(def %sh-printf-pieces
+  (fn (self s i n out)
+    (match
+      ((not (fx<? i n)) (reverse out))
+      ((= (string-ref s i) #\%)
+        (do
+          (def d (%sh-printf-percent s (fx+ i 1) n))
+          (self s (rest d) n (pair (first d) out))))
+      ((= (string-ref s i) #\\)
+        (match
+          ((%sh-printf-stop? s i n) (reverse (pair (lit stop) out)))
+          (#t
+            (do
+              (def e (%sh-printf-escape s (fx+ i 1) n))
+              (self s (rest e) n (pair (first e) out))))))
+      (#t
+        (do
+          (def j (%sh-printf-plain-end s i n))
+          (self s j n (pair (substring s i j) out)))))))
+
+(def %sh-printf-plain-end
+  (fn (self s i n)
+    (match
+      ((not (fx<? i n)) n)
+      ((= (string-ref s i) #\%) i)
+      ((= (string-ref s i) #\\) i)
+      (#t (self s (fx+ i 1) n)))))
+
+; Whether the backslash at I is that of a \c.
+(def %sh-printf-stop?
+  (fn (_ s i n)
+    (match
+      ((fx<? (fx+ i 1) n) (= (string-ref s (fx+ i 1)) #\c))
+      (#t ()))))
+
+; The directive whose % stands before I: answers (PIECE . NEXT), NEXT the index
+; after it.  A bad one takes the rest of the format, since the output ends there.
+(def %sh-printf-percent
+  (fn (_ s i n)
+    (def f (%sh-printf-run-end "-+ #0" s i n))
+    (def w (%sh-printf-count s f n ()))
+    (def p (match
+             ((%sh-printf-at? s (rest w) n #\.)
+               (%sh-printf-count s (fx+ (rest w) 1) n 0))
+             (#t (pair () (rest w)))))
+    (def c (%sh-printf-run-end "lLhz" s (rest p) n))
+    (match
+      ((%sh-printf-at? s i n #\%) (pair "%" (fx+ i 1)))
+      ((not (fx<? c n)) (%sh-printf-bad s i n))
+      ((not (sh-str-has-char? "diouxXfeEgGcsb" (string-ref s c)))
+        (%sh-printf-bad s i n))
+      (#t (pair (list (lit dir) (substring s i f) (first w) (first p)
+                      (string-ref s c))
+                (fx+ c 1))))))
+
+(def %sh-printf-bad
+  (fn (_ s i n) (pair (pair (lit bad) (substring s (fx+ i -1) n)) n)))
+
+(def %sh-printf-at?
+  (fn (_ s i n c) (match ((fx<? i n) (= (string-ref s i) c)) (#t ()))))
+
+; The end of the run from I of characters that CHARS holds.
+(def %sh-printf-run-end
+  (fn (self chars s i n)
+    (match
+      ((not (fx<? i n)) n)
+      ((sh-str-has-char? chars (string-ref s i)) (self chars s (fx+ i 1) n))
+      (#t i))))
+
+; A width or precision at I: (COUNT . NEXT), COUNT being NONE without one.
+(def %sh-printf-count
+  (fn (_ s i n none)
+    (def e (%sh-ar-digits-end s i n))
+    (match
+      ((%sh-printf-at? s i n #\*) (pair (lit star) (fx+ i 1)))
+      ((= e i) (pair none i))
+      (#t (pair (%sh-ar-digits-value s i e 10) e)))))
+
+; The escape whose backslash stands before I: (PIECE . NEXT).  The letters are
+; echo's and \e; a number is one to three octal digits, or x and one or two hex
+; digits.  A backslash before anything else is itself, and what follows it is
+; read on.
+(def %sh-printf-escape
+  (fn (_ s i n)
+    (def o (%sh-octal-end s i n (fx+ i 3)))
+    (def h (match
+             ((%sh-printf-at? s i n #\x) (%sh-hex-end s (fx+ i 1) n (fx+ i 3)))
+             (#t i)))
+    (def code
+      (match
+        ((not (fx<? i n)) ())
+        ((= (string-ref s i) #\e) 27)
+        (#t (%sh-echo-escape-code (string-ref s i)))))
+    (match
+      ((fx<? i o) (%sh-printf-octal s i o))
+      ((fx<? (fx+ i 1) h)
+        (pair (%sh-printf-byte (%sh-ar-digits-value s (fx+ i 1) h 16)) h))
+      ((null? code) (pair "\\" i))
+      (#t (pair (%sh-printf-byte code) (fx+ i 1))))))
+
+; The octal digits from I to E as a byte: a third digit that would take it past
+; 255 is not one of the escape's.
+(def %sh-printf-octal
+  (fn (self s i e)
+    (def v (%sh-ar-digits-value s i e 8))
+    (match
+      ((fx<? v 256) (pair (%sh-printf-byte v) e))
+      (#t (self s i (fx+ e -1))))))
+
+(def %sh-printf-byte
+  (fn (_ v) (match ((= v 0) (lit nul)) (#t (%sh-byte-string v)))))
+
+; --- printf: the output
+
+; PIECES, what is left of ALL this time round, with ARGS left of the START it
+; began with.  OUT is the text so far, latest first.  Answers the status.
+(def %sh-printf-pass
+  (fn (self all pieces start args out status)
+    (match
+      ((null? pieces)
+        (match
+          ((null? args) (%sh-printf-write out status))
+          ((same? args start) (%sh-printf-write out status))
+          (#t (self all all args args out status))))
+      ((eq? (first pieces) (lit stop)) (%sh-printf-write out status))
+      ((not (pair? (first pieces)))
+        (self all (rest pieces) start args (pair (first pieces) out) status))
+      ((eq? (first (first pieces)) (lit bad))
+        (do
+          (%sh-printf-write out status)
+          (%stderr "ash: printf: " (rest (first pieces)) ": invalid format\n")
+          1))
+      (#t
+        (do
+          (def d (rest (first pieces)))
+          (def w (%sh-printf-given (nth 1 d) args))
+          (def p (%sh-printf-given (nth 2 d) (nth 1 w)))
+          (def left (nth 1 p))
+          (def r (%sh-printf-convert (first d) (first w) (first p) (nth 3 d)
+                   (if (null? left) "" (first left)) out))
+          (def worst (%sh-printf-worse status (nth 2 w) (nth 2 p) (nth 1 r)))
+          (match
+            ((nth 2 r) (%sh-printf-write (first r) worst))
+            (#t (self all (rest pieces) start (if (null? left) () (rest left))
+                      (first r) worst))))))))
+
+(def %sh-printf-worse
+  (fn (_ a b c d)
+    (match ((= 0 (fx+ (fx+ a b) (fx+ c d))) 0) (#t 1))))
+
+; A width or precision, and the arguments after it: (COUNT ARGS STATUS).
+(def %sh-printf-given
+  (fn (_ count args)
+    (match
+      ((not (eq? count (lit star))) (list count args 0))
+      ((null? args) (list 0 () 0))
+      (#t
+        (do
+          (def v (%sh-printf-star (first args)))
+          (match
+            ((null? v)
+              (do (%sh-printf-invalid (first args)) (list 0 (rest args) 1)))
+            (#t (list v (rest args) 0))))))))
+
+; A * argument's value: a decimal number an int holds, or nil.
+(def %sh-printf-star
+  (fn (_ text)
+    (def v (%sh-test-int text))
+    (match
+      ((null? v) ())
+      ((< 2147483647 v) ())
+      ((< v -2147483647) ())
+      (#t v))))
+
+(def %sh-printf-invalid
+  (fn (_ text) (%stderr "ash: printf: invalid number '" text "'\n")))
+
+; ARG written onto OUT as the directive has it: (OUT STATUS STOPPED?).  A
+; negative width is the flag - and its size; a negative precision is none.
+(def %sh-printf-convert
+  (fn (_ flags width prec c arg out)
+    (def wide (if (null? width) 0 width))
+    (def left? (if (fx<? wide 0) #t (sh-str-has-char? flags #\-)))
+    (def size (if (fx<? wide 0) (- 0 wide) wide))
+    (def most (match ((null? prec) ()) ((fx<? prec 0) ()) (#t prec)))
+    (match
+      ((= c #\s)
+        (list (%sh-printf-pad (list (%sh-printf-clip arg most)) size left? out) 0 ()))
+      ((= c #\c)
+        (list (%sh-printf-pad
+                (list (if (= 0 (string-length arg)) (lit nul) (substring arg 0 1)))
+                size left? out)
+              0 ()))
+      ((= c #\b) (%sh-printf-b arg most size left? out))
+      (#t (%sh-printf-integer flags size most left? c arg out)))))
+
+(def %sh-printf-clip
+  (fn (_ text most)
+    (match
+      ((null? most) text)
+      ((fx<? most (string-length text)) (substring text 0 most))
+      (#t text))))
+
+; PIECES onto OUT, with spaces up to SIZE bytes after them or before.
+(def %sh-printf-pad
+  (fn (_ pieces size left? out)
+    (def gap (%sh-printf-fill #\space (fx+ size (- 0 (%sh-printf-bytes pieces 0)))))
+    (match
+      (left? (pair gap (%sh-printf-onto pieces out)))
+      (#t (%sh-printf-onto pieces (pair gap out))))))
+
+(def %sh-printf-onto
+  (fn (self pieces out)
+    (match ((null? pieces) out) (#t (self (rest pieces) (pair (first pieces) out))))))
+
+(def %sh-printf-bytes
+  (fn (self pieces sum)
+    (match
+      ((null? pieces) sum)
+      ((string? (first pieces))
+        (self (rest pieces) (fx+ sum (string-length (first pieces)))))
+      (#t (self (rest pieces) (fx+ sum 1))))))
+
+; N of the character C, and none when N is not positive.
+(def %sh-printf-fill
+  (fn (_ c n) (match ((fx<? 0 n) (make-string n c)) (#t ""))))
+
+; --- printf: %b
+
+(def %sh-printf-b
+  (fn (_ arg most size left? out)
+    (def r (%sh-printf-b-pieces arg 0 (string-length arg) ()))
+    (list (%sh-printf-pad (%sh-printf-first (first r) most) size left? out)
+          0 (rest r))))
+
+; The pieces ARG stands for and whether a \c ended them: (PIECES . STOPPED?).
+; An octal escape here may have a 0 before its three digits.
+(def %sh-printf-b-pieces
+  (fn (self s i n out)
+    (match
+      ((not (fx<? i n)) (pair (reverse out) ()))
+      ((not (= (string-ref s i) #\\))
+        (do
+          (def j (%sh-backslash-from s i n))
+          (self s j n (pair (substring s i j) out))))
+      ((%sh-printf-stop? s i n) (pair (reverse out) #t))
+      (#t
+        (do
+          (def zero? (if (%sh-printf-at? s (fx+ i 1) n #\0)
+                       (fx<? (fx+ i 2) (%sh-octal-end s (fx+ i 2) n (fx+ i 3)))
+                       ()))
+          (def e (%sh-printf-escape s (fx+ i (if zero? 2 1)) n))
+          (self s (rest e) n (pair (first e) out)))))))
+
+; The first MOST bytes of PIECES, or all of them when MOST is nil.
+(def %sh-printf-first
+  (fn (self pieces most)
+    (match
+      ((null? most) pieces)
+      ((null? pieces) ())
+      ((not (fx<? 0 most)) ())
+      ((string? (first pieces))
+        (pair (%sh-printf-clip (first pieces) most)
+              (self (rest pieces)
+                    (fx+ most (- 0 (string-length (first pieces)))))))
+      (#t (pair (first pieces) (self (rest pieces) (fx+ most -1)))))))
+
+; --- printf: the integers
+;
+; A number here is (NEGATIVE? . DIGITS), DIGITS being its size in hex, least
+; digit first and none for 0.  It may take 64 bits, which the shell's own
+; integers wrap past or may be too narrow for, so each step is on one digit.
+
+(def %sh-printf-integer
+  (fn (_ flags size most left? c arg out)
+    (def signed? (sh-str-has-char? "di" c))
+    (def read (%sh-printf-ranged (%sh-printf-number arg) signed?))
+    (def v (if (null? read) (pair () ()) read))
+    (def digits (%sh-printf-digits (rest v) c most))
+    (def sign
+      (match
+        ((first v) "-")
+        ((not signed?) "")
+        ((sh-str-has-char? flags #\+) "+")
+        ((sh-str-has-char? flags #\space) " ")
+        (#t "")))
+    (def alt
+      (if (sh-str-has-char? flags #\#)
+        (%sh-printf-alternate c (null? (rest v)) digits)
+        ""))
+    (def lead (string-append sign alt))
+    ; The flag 0 fills between the sign and the digits, and gives way to the
+    ; flag - and to a precision.
+    (def zeros
+      (match
+        (left? "")
+        ((not (null? most)) "")
+        ((sh-str-has-char? flags #\0)
+          (%sh-printf-fill #\0
+            (fx+ size (- 0 (fx+ (string-length lead) (string-length digits))))))
+        (#t "")))
+    (if (null? read) (%sh-printf-invalid arg))
+    (list (%sh-printf-pad (list lead zeros digits) size left? out)
+          (if (null? read) 1 0) ())))
+
+; What the flag # puts before DIGITS: 0x for hex but for 0, and for octal the
+; 0 they do not open with.
+(def %sh-printf-alternate
+  (fn (_ c zero? digits)
+    (match
+      ((= c #\o)
+        (match
+          ((= 0 (string-length digits)) "0")
+          ((= (string-ref digits 0) #\0) "")
+          (#t "0")))
+      (zero? "")
+      ((= c #\x) "0x")
+      ((= c #\X) "0X")
+      (#t ""))))
+
+; HEX as the text conversion C has it, of at least MOST digits.  A precision
+; of 0 writes 0 as no digits at all.
+(def %sh-printf-digits
+  (fn (_ hex c most)
+    (def text
+      (match
+        ((null? hex) (if (if (null? most) () (= most 0)) "" "0"))
+        ((= c #\x) (%sh-printf-text hex 87 ()))
+        ((= c #\X) (%sh-printf-text hex 55 ()))
+        (#t (%sh-printf-text
+              (%sh-printf-based (reverse hex) 16 (if (= c #\o) 8 10) ()) 87 ()))))
+    (if (null? most) text
+      (string-append
+        (%sh-printf-fill #\0 (fx+ most (- 0 (string-length text)))) text))))
+
+; DIGITS, least first, as text, LETTER being ten less than the code of the
+; digit for ten.
+(def %sh-printf-text
+  (fn (self digits letter out)
+    (match
+      ((null? digits) (bytes->str out))
+      (#t (self (rest digits) letter
+                (pair (fx+ (first digits) (if (fx<? (first digits) 10) 48 letter))
+                      out))))))
+
+; The digits MOST-FIRST of the base FROM as digits of the base TO, least first,
+; onto the number OUT already holds.
+(def %sh-printf-based
+  (fn (self most-first from to out)
+    (match
+      ((null? most-first) out)
+      (#t (self (rest most-first) from to
+                (%sh-printf-times out from to (first most-first)))))))
+
+; DIGITS of the base TO, times N and with CARRY added.
+(def %sh-printf-times
+  (fn (self digits n to carry)
+    (def sum
+      (if (null? digits) carry (fx+ (fx* (first digits) n) carry)))
+    (def d (% sum to))
+    (match
+      ((if (null? digits) (= sum 0) ()) ())
+      (#t (pair d (self (if (null? digits) () (rest digits)) n to
+                        (/ (- sum d) to)))))))
+
+; V as the conversion holds it, in 64 bits, or nil when it does not fit.  An
+; unsigned conversion writes a negative number as its two's complement.
+(def %sh-printf-ranged
+  (fn (_ v signed?)
+    (match
+      ((null? v) ())
+      ((null? (rest v)) (pair () ()))
+      ((if (first v) #t signed?)
+        (match
+          ((not (%sh-printf-signed-fits? (first v) (rest v))) ())
+          (signed? v)
+          (#t (pair () (%sh-printf-complement (rest v) 16 1)))))
+      ((fx<? 16 (length (rest v))) ())
+      (#t v))))
+
+; Whether a number of the size HEX is one from -2^63 to 2^63 - 1.
+(def %sh-printf-signed-fits?
+  (fn (_ negative? hex)
+    (def n (length hex))
+    (match
+      ((fx<? n 16) #t)
+      ((fx<? 16 n) ())
+      ((fx<? (last hex) 8) #t)
+      ((not negative?) ())
+      (#t (%sh-printf-2^63? hex)))))
+
+(def %sh-printf-2^63?
+  (fn (self hex)
+    (match
+      ((null? (rest hex)) (= (first hex) 8))
+      ((= (first hex) 0) (self (rest hex)))
+      (#t ()))))
+
+; The N hex digits of what HEX takes from 2 to the 4N, CARRY starting as 1.
+(def %sh-printf-complement
+  (fn (self hex n carry)
+    (match
+      ((= n 0) ())
+      (#t
+        (do
+          (def d (fx+ (- 15 (if (null? hex) 0 (first hex))) carry))
+          (pair (if (= d 16) 0 d)
+                (self (if (null? hex) () (rest hex)) (fx+ n -1)
+                      (if (= d 16) 1 0))))))))
+
+; The number TEXT writes, or nil when it writes none.
+(def %sh-printf-number
+  (fn (_ text)
+    (def n (string-length text))
+    (def i (%sh-ar-skip-ws text 0 n))
+    (match
+      ((= n 0) (pair () ()))
+      ((sh-str-has-char? "'\"" (string-ref text 0))
+        (pair ()
+          (if (= n 1) ()
+            (%sh-printf-times () 1 16 (%sh-printf-code (string-ref text 1))))))
+      ((not (fx<? i n)) ())
+      ((= (string-ref text i) #\-) (%sh-printf-constant text (fx+ i 1) n #t))
+      ((= (string-ref text i) #\+) (%sh-printf-constant text (fx+ i 1) n ()))
+      (#t (%sh-printf-constant text i n ())))))
+
+; A byte's value, which a string may hand over with either sign.
+(def %sh-printf-code (fn (_ c) (if (fx<? c 0) (fx+ c 256) (fx+ c 0))))
+
+; The constant from I to N: hex digits after 0x, octal ones after 0, or decimal
+; ones.
+(def %sh-printf-constant
+  (fn (_ text i n negative?)
+    (match
+      ((not (fx<? i n)) ())
+      ((%sh-ar-hex-prefix? text i n)
+        (%sh-printf-read text (fx+ i 2) n 16 negative?))
+      ((= (string-ref text i) #\0) (%sh-printf-read text i n 8 negative?))
+      (#t (%sh-printf-read text i n 10 negative?)))))
+
+(def %sh-printf-read
+  (fn (_ text i n base negative?)
+    (match
+      ((not (fx<? i n)) ())
+      ((fx<? (%sh-printf-base-end text i n base) n) ())
+      (#t (pair negative?
+            (%sh-printf-based (%sh-printf-values text i n) base 16 ()))))))
+
+; The end of the run from I of digits that BASE has.
+(def %sh-printf-base-end
+  (fn (self text i n base)
+    (match
+      ((not (fx<? i n)) n)
+      ((not (%sh-hex-digit? (string-ref text i))) i)
+      ((fx<? (%sh-digit-value (string-ref text i)) base)
+        (self text (fx+ i 1) n base))
+      (#t i))))
+
+(def %sh-printf-values
+  (fn (self text i n)
+    (match
+      ((not (fx<? i n)) ())
+      (#t (pair (%sh-digit-value (string-ref text i)) (self text (fx+ i 1) n))))))
+
+; --- printf: the write
+
+; OUT, latest first, to standard output; answers STATUS, or 1 when it could
+; not be written.
+(def %sh-printf-write
+  (fn (_ out status) (%sh-printf-write-runs (reverse out) () status)))
+
+; Each NUL goes out as the one that ends the text before it in memory, so the
+; text RUN holds, latest first, is written up to it or up to the end.
+(def %sh-printf-write-runs
+  (fn (self pieces run status)
+    (match
+      ((null? pieces) (%sh-printf-write-run run 0 status))
+      ((string? (first pieces)) (self (rest pieces) (pair (first pieces) run) status))
+      (#t (self (rest pieces) () (%sh-printf-write-run run 1 status))))))
+
+(def %sh-printf-write-run
+  (fn (_ run nuls status)
+    (def text (ash-join "" (reverse run)))
+    (def size (fx+ (string-length text) nuls))
+    (match
+      ((= size 0) status)
+      ((fx<? (sh-fd-write-bytes 1 text size) 0) 1)
+      (#t status))))
+
 ; The working directory as a path rather than as an inode: the route the
 ; shell took to it, with any symlink on that route left as it was written.
 ; POSIX folds `.` and `..` in a cd operand by text instead of by following the
@@ -6025,6 +6570,7 @@
   (list (pair "["      %sh-bracket)
         (pair "test"   %sh-test)
         (pair "echo"   %sh-echo)
+        (pair "printf" %sh-printf)
         (pair ":"      %sh-true)
         (pair "true"   %sh-true)
         (pair "false"  %sh-false)

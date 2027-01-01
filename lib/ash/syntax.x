@@ -34,7 +34,7 @@
         "case" "in" "esac" "!" "{" "}"))
 
 (def sh-syntax-builtins
-  (list "[" "test" "echo" ":" "true" "false" "read" "shift" "set" "local"
+  (list "[" "test" "echo" "printf" ":" "true" "false" "read" "shift" "set" "local"
         "return" "break" "continue" "cd" "export" "unset" "exit" "eval" "."
         "command" "getopts" "pwd" "readonly" "exec" "trap" "wait" "type"
         "source" "alias" "unalias" "hash"))

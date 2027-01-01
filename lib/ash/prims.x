@@ -242,6 +242,7 @@
 (def %file-ltype (method-of File (lit ltype)))
 (def %file-read-all (method-of File (lit read-all)))
 (def %file-list-dir (method-of File (lit list-dir)))
+(def %file-write (method-of File (lit write)))
 (def %assoc-entry (method-of Assoc (lit entry)))
 (def %str8-join (method-of Str8 (lit join)))
 
@@ -534,6 +535,10 @@
 ; the pipe.  (Sys fd-write) answers the byte count; the shell has no use for it.
 (def sh-fd-write (fn (_ fd text) (%sys-fd-write Sys fd text)))
 
+; SIZE bytes from where TEXT starts, one of which may be the NUL that ends it.
+; Answers the byte count, or a negative number when nothing could be written.
+(def sh-fd-write-bytes (fn (_ fd text size) (%file-write File fd text size)))
+
 (provide ash/prims
   make-token-base base-make-type token-read-string
   first-int set-first-int! convert buffer-token
@@ -548,6 +553,7 @@
   sh-path-permits?
   sh-read-file sh-read-line sh-read-line-fd
   sh-read-hit-eof? sh-read-all-fd sh-list-dir sh-sort-strings sh-fd-write
+  sh-fd-write-bytes
   ; the helpers the other modules read
   fx* set-first! set-rest!
   ash-int-type ash-join ash-number->str ash-take str-append-2 token-read-str)
