@@ -99,12 +99,15 @@ file `>` or `>>` creates has permission 0666 less the umask, and one already
 there keeps its mode; `<>` opens its file for reading and writing, creating it
 if need be.
 
-Builtins: `echo` (with `-n`), `cd`, `pwd`, `export`, `local`, `unset` (`-f`
+Builtins: `echo` (with `-n`), `printf`, `cd`, `pwd`, `export`, `local`, `unset` (`-f`
 for functions, `-v` for variables), `read` (`-r`, and `-d DELIM` to read to a
 byte other than newline, `-d ''` to a NUL), `set`, `test` / `[`, `.` /
 `source`, `eval`, `exec`, `getopts`, `command`, `type`, `trap`, `wait`,
 `readonly`, `break`, `continue`, `return`, `shift`, `exit`, `true`, `false`,
 `:`, `alias`, `unalias`, `hash`.
+`printf` writes `%s`, `%c`, `%b`, `%d`, `%i`, `%u`, `%o`, `%x` and `%X` itself,
+with flags, width and precision, and hands a format with `%f`, `%e` or `%g` to
+the `printf` on PATH.
 A word one of them takes as a variable's name must be a NAME — a letter or
 underscore, then letters, digits and underscores — and so must a function's
 name and a `for` loop's variable. `.` looks for a file named without a `/` in

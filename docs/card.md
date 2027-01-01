@@ -299,6 +299,7 @@ echo hi                           # -> mine: hi
 | Builtin                    | Does                                         |
 |----------------------------|----------------------------------------------|
 | `echo [-n] WORD...`        | prints its words                             |
+| `printf FORMAT WORD...`    | prints its words as FORMAT has them          |
 | `cd [-L\|-P] [DIR]` `pwd`   | the working directory; `cd -` goes back      |
 | `read [-r] [-d C] NAME...` | a line into the names, the last takes the rest |
 | `export NAME[=V]`          | NAME goes to the commands this shell runs    |
@@ -329,6 +330,8 @@ echo $rest                        # -> beta gamma
 eval 'v=7'
 echo $v                           # -> 7
 command -v cd                     # -> cd
+printf "%s=%03d\n" a 1 b 2         # -> a=001
+                                  # -> b=002
 
 set -- -a -b val file
 while getopts ab: opt; do
